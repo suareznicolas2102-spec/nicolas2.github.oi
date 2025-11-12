@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PDF/Image → Word (ES → EN)</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;max-width:980px;margin:28px auto;padding:0 20px;color:#0f172a;}
+    h1{font-size:1.6rem;margin-bottom:4px}
+    p{margin-top:0.2rem;color:#334155}
+    .card{background:#fff;border-radius:10px;padding:18px;box-shadow:0 6px 22px rgba(2,6,23,0.06);margin-top:18px;}
+    label{display:block;margin-bottom:8px;font-weight:600}
+    input[type=file]{display:block;margin-bottom:12px}
+    button{background:#0369a1;color:#fff;border:0;padding:10px 14px;border-radius:8px;cursor:pointer}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    textarea{width:100%;min-height:130px;padding:10px;border-radius:8px;border:1px solid #e2e8f0}
+    .progress{margin-top:10px}
+    .small{font-size:.9rem;color:#475569}
+    .warning{color:#b91c1c;font-weight:600}
+  </style>
+  <!-- Librerías via CDN -->
+  <!-- Tesseract.js (OCR) --> 
+  <script src="https://unpkg.com/tesseract.js@v4.1.1/dist/tesseract.min.js"></script>
+  <!-- PDF.js (renderizar PDF a canvas) -->
+  <script src="https://unpkg.com/pdfjs-dist@2.16.105/build/pdf.min.js"></script>
+  <!-- docx (generar .docx en browser) -->
+  <script type="module" src="https://unpkg.com/docx@9.5.1/build/index.js"></script>
+</head>
+<body>
+  <h1>Convertir PDF/Imágenes → Word (español → inglés)</h1>
+  <p class="small">
+    Sube archivos PDF o imágenes. El texto se extraerá por OCR, se traducirá y podrás descargar un .docx con el texto en inglés.
+  </p>
+
+  <div class="card">
+    <label>Selecciona archivos (PDF / JPG / PNG)</label>
+    <input id="files" type="file" accept=".pdf,image/*" multiple />
+
+    <div style="display:flex;gap:10px;margin-top:8px;">
+      <button id="startBtn">Procesar y Generar .docx</button>
+      <button id="downloadBtn" disabled>Descargar último .docx</button>
+    </div>
+
+    <div class="progress" id="log" aria-live="polite" style="margin-top:12px;color:#0f172a"></div>
+
+    <div style="margin-top:12px">
+      <label>Texto reconocido (original)</label>
+      <textarea id="recognizedText" placeholder="Aquí aparecerá el texto extraído..." readonly></textarea>
+    </div>
+
+    <div style="margin-top:12px">
+      <label>Traducción (inglés)</label>
+      <textarea id="translatedText" placeholder="Aquí aparecerá la traducción..." readonly></textarea>
+    </div>
+
+    <p class="small" style="margin-top:10px">
+      <strong>Limitaciones:</strong> el OCR y la traducción se hacen en navegador / API pública. Archivos grandes pueden tardar y consumir memoria. Para uso en producción o alto volumen, se recomienda montar un backend y/o instancia propia de LibreTranslate. 
+    </p>
+  </div>
+
+<script>
+(async () => {
+  // Nota: docx se importó como módulo desde CDN; accederemos dinámicamente.
+  const docxModule = await import('https://unpkg.com/docx@9.5.1/build/index.js');
+  const { Document, Packer, Paragraph, TextRun } = docxModule;
+
+  const filesEl = document.getElementById('files');
+  const startBtn = document.getElementById('startBtn');
+  const downloadBtn = document.getElementById('downloadBtn');
+  const logEl = document.getElementById('log');
+  const recognizedEl = document.getElementById('recognizedText');
+  const translatedEl = document.getElementById('translatedText');
+
+  // Configuración PDF.js worker
+  if (window['pdfjsLib']) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://unpkg.com/pdfjs-dist@2.16.105/build/pdf.worker.min.js';
+  }
+
+  // Utilidades de log
+  function log(msg, warn=false){
+    logEl.innerText = msg;
+    if(warn) logEl.classList.add('warning'); else logEl.classList.remove('warning');
+    console.log('[convert]', msg);
+  }
+
+  // Convertir imagen/canvas a blob para Tesseract
+  function canvasToBlob(canvas){ return new Promise(resolve => canvas.toBlob(resolve, 'image/png')); }
+
+  // OCR con Tesseract.js (idioma: español 'spa' por defecto)
+  async function ocrImageBlob(blob){
+    log('Ejecutando OCR (esto puede tardar según el tamaño)...');
+    const { createWorker } = Tesseract;
+    const worker = createWorker({
+      logger: m => {
+        // puedes mostrar m.progress si deseas barra
+        // console.log(m)
+      }
+    });
+    await worker.load();
+    await worker.loadLanguage('spa');
+    await worker.initialize('spa');
+    const { data: { text } } = await worker.recognize(blob);
+    await worker.terminate();
+    return text;
+  }
+
+  // Extraer texto de PDF: renderizamos cada página a canvas y OCR sobre la imagen resultante.
+  async function extractTextFromPDF(file){
+    log(`Leyendo PDF: ${file.name}`);
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = pdfjsLib.getDocument({data: arrayBuffer});
+    const pdf = await loadingTask.promise;
+    let fullText = '';
+    for(let p=1; p<=pdf.numPages; p++){
+      log(`Renderizando página ${p} de ${pdf.numPages}...`);
+      const page = await pdf.getPage(p);
+      const viewport = page.getViewport({scale: 2}); // escala para mejor OCR
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      const ctx = canvas.getContext('2d');
+      await page.render({canvasContext: ctx, viewport}).promise;
+      const blob = await canvasToBlob(canvas);
+      const pageText = await ocrImageBlob(blob);
+      fullText += `\n\n--- Página ${p} ---\n\n` + pageText;
+    }
+    return fullText;
+  }
+
+  // Extraer texto de imagen (directamente OCR)
+  async function extractTextFromImage(file){
+    log(`Procesando imagen: ${file.name}`);
+    // si es posible usar directamente blob
+    const blob = await file.slice(0, file.size, file.type);
+    return await ocrImageBlob(blob);
+  }
+
+  // Llamada a LibreTranslate para traducir ES -> EN
+  async function translateText(text){
+    log('Traduciendo texto (es → en)...');
+    // Endpoint público: https://libretranslate.com/translate
+    // Si deseas usar una instancia propia, cambia la URL.
+    const url = 'https://libretranslate.com/translate';
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          q: text,
+          source: 'es',
+          target: 'en',
+          format: 'text'
+        })
+      });
+      if(!res.ok) throw new Error('Error al traducir: ' + res.status);
+      const data = await res.json();
+      return data.translatedText || '';
+    } catch (err) {
+      console.error(err);
+      throw new Error('Fallo en la traducción. Revisa conexión o límites del servicio.');
+    }
+  }
+
+  // Generar .docx (docx library)
+  async function generateDocx(filename, textChunks){
+    log('Generando archivo .docx...');
+    const doc = new Document();
+    // textChunks es array de strings (secciones/párrafos)
+    textChunks.forEach(chunk => {
+      // dividir en párrafos por doble salto o líneas largas
+      const parts = chunk.split(/\n{1,}/).filter(Boolean);
+      parts.forEach(p => {
+        const para = new Paragraph({
+          children: [ new TextRun(p) ]
+        });
+        doc.addSection({children: [para]});
+      });
+    });
+
+    const packer = new Packer();
+    const blob = await packer.toBlob(doc);
+    // crear enlace para descarga
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    // habilitar botón descarga
+    downloadBlob = blob;
+    downloadBtn.disabled = false;
+    log('Archivo .docx listo para descargar.');
+    return blob;
+  }
+
+  // variable para almacenar último blob creado
+  let downloadBlob = null;
+
+  downloadBtn.addEventListener('click', () => {
+    if(!downloadBlob) return;
+    const url = URL.createObjectURL(downloadBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'translated_document.docx';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  startBtn.addEventListener('click', async () => {
+    const files = Array.from(filesEl.files || []);
+    if(files.length === 0){
+      alert('Selecciona al menos un archivo.');
+      return;
+    }
+
+    startBtn.disabled = true;
+    downloadBtn.disabled = true;
+    recognizedEl.value = '';
+    translatedEl.value = '';
+    downloadBlob = null;
+
+    try {
+      let fullRecognized = '';
+      for(const file of files){
+        const type = file.type || '';
+        if(file.name.toLowerCase().endsWith('.pdf') || type === 'application/pdf'){
+          const txt = await extractTextFromPDF(file);
+          fullRecognized += `\n\n*** ${file.name} (PDF) ***\n` + txt;
+        } else if(type.startsWith('image/') || /\.(jpe?g|png|bmp|tiff?)$/i.test(file.name)){
+          const txt = await extractTextFromImage(file);
+          fullRecognized += `\n\n*** ${file.name} (IMAGE) ***\n` + txt;
+        } else {
+          log('Tipo de archivo no soportado: ' + file.name, true);
+        }
+      }
+
+      recognizedEl.value = fullRecognized || '[No se detectó texto]';
+      // Si hay mucho texto, LibreTranslate recomienda enviar por partes. Haremos chunking (máx ~5000 chars por petición)
+      const CHUNK_SIZE = 4000;
+      const chunks = [];
+      for(let i=0;i<fullRecognized.length;i+=CHUNK_SIZE){
+        chunks.push(fullRecognized.slice(i,i+CHUNK_SIZE));
+      }
+
+      let translatedAll = '';
+      for(let i=0;i<chunks.length;i++){
+        log(`Traduciendo parte ${i+1} de ${chunks.length}...`);
+        const t = await translateText(chunks[i] || '');
+        translatedAll += t + '\n\n';
+      }
+      translatedEl.value = translatedAll || '[Traducción vacía]';
+
+      // Generar docx con la traducción
+      await generateDocx('translated_document.docx', [translatedAll]);
+
+      log('Proceso finalizado. Puedes descargar el .docx.');
+    } catch (err) {
+      console.error(err);
+      log('Error: ' + (err.message || err), true);
+      alert('Ocurrió un error: ' + (err.message || err));
+    } finally {
+      startBtn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>
